@@ -88,6 +88,9 @@ JOB_STATES = {
     "cancelling",
     "changingTool",
 }
+# While a job runs, refresh at most every PRINTING_INTERVAL seconds so the
+# position / progress follow the print (4 small requests: fine for a Duet 2)
+PRINTING_INTERVAL = 5
 EVENT_PRINT_STARTED = "duet3d_print_started"
 EVENT_PRINT_FINISHED = "duet3d_print_finished"
 EVENT_PRINT_FAILED = "duet3d_print_failed"

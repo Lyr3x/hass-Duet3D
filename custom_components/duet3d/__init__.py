@@ -48,6 +48,7 @@ from .const import (
     CONF_SBC_GCODE_PATH,
     CONF_TEXT_PLAIN_HEADER,
     JOB_STATES,
+    PRINTING_INTERVAL,
     EVENT_PRINT_STARTED,
     EVENT_PRINT_FINISHED,
     EVENT_PRINT_FAILED,
@@ -399,6 +400,7 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
     def track_print_events(self):
         """Fire duet3d_print_started / finished / failed on state changes."""
         self._last_state = self.value("Current State")
+        self._adjust_interval(self._last_state)
         self._last_file = self.value("File Name")
         self.config_entry.async_on_unload(
             self.async_add_listener(self._async_check_print_events)
@@ -409,6 +411,7 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
         if not self.last_update_success or not self.data:
             return
         state = self.value("Current State")
+        self._adjust_interval(state)
         file_name = self.value("File Name") or self._last_file
         previous = self._last_state
         self._last_state = state
@@ -430,6 +433,14 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
                 self.hass.bus.async_fire(EVENT_PRINT_FAILED, {**data, "reason": "aborted"})
             else:
                 self.hass.bus.async_fire(EVENT_PRINT_FINISHED, data)
+
+    def _adjust_interval(self, state):
+        """Faster refresh while printing, configured interval otherwise."""
+        interval = self.interval
+        if state in JOB_STATES:
+            interval = min(interval, PRINTING_INTERVAL)
+        if self.update_interval != timedelta(seconds=interval):
+            self.update_interval = timedelta(seconds=interval)
 
     async def async_send_gcode(self, code: str):
         """Send G-code (standalone: rr_gcode with the shared session)."""
