@@ -80,5 +80,6 @@ PRINTER_STATUS = {
     "changingTool",
     "off",
     "paused",
-    "pausing" "updating",
+    "pausing",
+    "updating",
 }

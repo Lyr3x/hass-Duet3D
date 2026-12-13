@@ -1,6 +1,6 @@
-send_gcode:
+send_code:
   name: Send GCodes to Duet
-  description: Send any GCode to the Duet3D DSF API
+  description: Send any G-code to the Duet (standalone or SBC)
   fields:
     gcode:
       name: GCode

@@ -13,6 +13,7 @@ from homeassistant.const import (
     CONF_HOST,
     CONF_PORT,
     CONF_SSL,
+    CONF_PASSWORD,
 )
 from .const import (
     ATTR_GCODE,
@@ -50,6 +51,16 @@ def async_register_services(hass: HomeAssistant, config_entry: ConfigEntry) -> N
             async with aiohttp.ClientSession() as session:
                 async with asyncio.timeout(10):
                     if config_entry.data[CONF_STANDALONE]:
+                        # Same login as the coordinator: without it a
+                        # password-protected board answers 401
+                        password = config_entry.data.get(CONF_PASSWORD, "")
+                        if password:
+                            login = await session.get(
+                                url.replace(CONF_STANDALONE_GCODE_PATH, "/rr_connect"),
+                                params={"password": password},
+                                ssl=False,
+                            )
+                            login.raise_for_status()
                         params = {"gcode": call.data[ATTR_GCODE]}
 
                         response = await session.get(
