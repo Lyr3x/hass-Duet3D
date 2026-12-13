@@ -8,12 +8,12 @@ import homeassistant.util.dt as dt_util
 import voluptuous as vol
 
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_HOST,
     CONF_PORT,
     CONF_SSL,
-    CONF_PASSWORD,
 )
 from .const import (
     ATTR_GCODE,
@@ -48,40 +48,26 @@ def async_register_services(hass: HomeAssistant, config_entry: ConfigEntry) -> N
                 CONF_SBC_GCODE_PATH,
             )
         try:
-            async with aiohttp.ClientSession() as session:
-                async with asyncio.timeout(10):
-                    if config_entry.data[CONF_STANDALONE]:
-                        # Same login as the coordinator: without it a
-                        # password-protected board answers 401
-                        password = config_entry.data.get(CONF_PASSWORD, "")
-                        if password:
-                            login = await session.get(
-                                url.replace(CONF_STANDALONE_GCODE_PATH, "/rr_connect"),
-                                params={"password": password},
-                                ssl=False,
-                            )
-                            login.raise_for_status()
-                        params = {"gcode": call.data[ATTR_GCODE]}
-
-                        response = await session.get(
-                            url,
-                            params=params,
-                            headers=CONF_TEXT_PLAIN_HEADER,
-                            ssl=False,
-                        )
-                    else:
+            async with asyncio.timeout(10):
+                if config_entry.data[CONF_STANDALONE]:
+                    # Reuse the coordinator's login (rr_connect + session
+                    # key): a second session would be wasted on the Duet 2
+                    coordinator = hass.data[DOMAIN][config_entry.entry_id][
+                        "coordinator"
+                    ]
+                    await coordinator._get_json(url, {"gcode": call.data[ATTR_GCODE]})
+                else:
+                    async with aiohttp.ClientSession() as session:
                         response = await session.post(
                             url,
                             data=call.data[ATTR_GCODE],
                             headers=CONF_TEXT_PLAIN_HEADER,
                             ssl=False,
                         )
-                    response.raise_for_status()
-                    if response.status == 200:
-                        return await response.text()
-        except (asyncio.TimeoutError, aiohttp.ClientError) as error:
-            raise ConnectionError(
-                f"Error communicating with printer at {url}"
+                        response.raise_for_status()
+        except (TimeoutError, aiohttp.ClientError) as error:
+            raise HomeAssistantError(
+                f"Error communicating with printer at {url}: {error}"
             ) from error
 
     if not hass.services.has_service(DOMAIN, SERVICE_SEND_GCODE):

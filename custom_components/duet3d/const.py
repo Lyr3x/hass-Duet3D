@@ -22,6 +22,11 @@ CONF_STANDALONE_GCODE_PATH = "/rr_gcode"
 CONF_BASE_URL = "base_url"
 SERVICE_SEND_GCODE = "send_code"
 CONF_INTERVAL = "update_interval"
+# Standalone: one rr_model request per group instead of one per sensor.
+# d99 = full depth, v = verbose fields, n = keep nulls (same values as
+# the old per-sensor requests).
+STANDALONE_MODEL_KEYS = ("state", "job", "heat", "move.axes")
+STANDALONE_MODEL_FLAGS = "d99vn"
 
 SENSOR_TYPES = {
     "Bed Temperatures": {

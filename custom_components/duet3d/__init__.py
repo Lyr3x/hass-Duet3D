@@ -13,6 +13,7 @@ from homeassistant.helpers.update_coordinator import (
 )
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 import homeassistant.util.dt as dt_util
 from typing import cast
 from yarl import URL
@@ -40,7 +41,9 @@ from .const import (
     DOMAIN,
     CONF_INTERVAL,
     SENSOR_TYPES,
-    CONF_JSON_HEADER
+    CONF_JSON_HEADER,
+    STANDALONE_MODEL_KEYS,
+    STANDALONE_MODEL_FLAGS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,6 +55,53 @@ def _first_str(value):
     if isinstance(value, list):
         value = value[0] if value else None
     return None if value is None else str(value)
+
+
+_MISSING = object()
+
+
+def _walk(data, path):
+    """Follow a dotted path like 'heaters[0].current' inside data."""
+    if not path:
+        return data
+    for element in path.split("."):
+        if data is None:
+            return None
+        if "[" in element:
+            name, index = element[:-1].split("[")
+            if name:
+                if not isinstance(data, dict) or name not in data:
+                    return None
+                data = data[name]
+            if not isinstance(data, list):
+                return None
+            index = int(index)
+            if index >= len(data):
+                return None
+            data = data[index]
+        else:
+            if not isinstance(data, dict) or element not in data:
+                return None
+            data = data[element]
+    return data
+
+
+def _extract_from_model(model, path):
+    """Find path ('job.file.numLayers') in the grouped rr_model answers."""
+    best = None
+    for key in model:
+        if (path == key or path.startswith(key + ".") or path.startswith(key + "[")) and (
+            best is None or len(key) > len(best)
+        ):
+            best = key
+    if best is None:
+        return _MISSING
+    rest = path[len(best):]
+    if rest.startswith("."):
+        rest = rest[1:]
+    elif rest.startswith("["):
+        rest = rest  # e.g. key 'move.axes' + '[0]'
+    return _walk(model[best], rest)
 
 
 def has_all_unique_names(value):
@@ -138,6 +188,8 @@ async def async_unload_entry(hass, entry):
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+        await coordinator.async_disconnect()
         del hass.data[DOMAIN][entry.entry_id]
     return unload_ok
 
@@ -168,13 +220,15 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
                 config_entry.data[CONF_PORT]
         )
         
-        self.identification_path = None
+        # Standalone login: rr_connect once, then reuse the session key;
+        # log in again only when the board answers 401 (session expired).
+        self.password = ""
+        self.session_key = None
+        self.logged_in = False
+        self.session = async_get_clientsession(hass, verify_ssl=False)
         if self.config_entry.data[CONF_STANDALONE]:
             self.status_api_url = self.base_url+CONF_STANDALONE_API
-            #if standalone and has password
-            password = config_entry.data.get(CONF_PASSWORD, "")
-            if password:
-                self.identification_path = "/rr_connect?password=" + password
+            self.password = config_entry.data.get(CONF_PASSWORD, "") or ""
         else:
             self.status_api_url = "http{0}://{1}:{2}{3}{4}".format(
                 "s" if self.config_entry.data[CONF_SSL] else "",
@@ -203,35 +257,85 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
                 tools = temps.keys()
         return tools
 
-    async def get_status(self, key=None):
+    def _headers(self):
+        headers = dict(CONF_JSON_HEADER)
+        if self.session_key is not None:
+            headers["X-Session-Key"] = str(self.session_key)
+        return headers
+
+    async def _login(self):
+        """rr_connect with the board password (standalone only)."""
+        self.session_key = None
+        async with self.session.get(
+            f"{self.base_url}/rr_connect",
+            params={"password": self.password},
+            headers=CONF_JSON_HEADER,
+        ) as response:
+            response.raise_for_status()
+            try:
+                answer = await response.json(content_type=None)
+            except ValueError:
+                answer = {}
+        err = answer.get("err", 0) if isinstance(answer, dict) else 0
+        if err == 1:
+            raise UpdateFailed("Duet3D board refused the password")
+        if err == 2:
+            raise UpdateFailed("Duet3D board has no free session")
+        if isinstance(answer, dict):
+            self.session_key = answer.get("sessionKey")
+        self.logged_in = True
+
+    async def _get_json(self, url, params=None):
+        """GET a JSON document, logging in first / again on 401 if needed."""
+        for attempt in range(2):
+            if self.password and not self.logged_in:
+                await self._login()
+            async with self.session.get(
+                url, params=params, headers=self._headers()
+            ) as response:
+                if response.status == 401 and self.password and attempt == 0:
+                    self.logged_in = False
+                    continue
+                response.raise_for_status()
+                return await response.json(content_type=None)
+        return None
+
+    async def async_disconnect(self):
+        """Free the board session (the Duet 2 only has a few)."""
+        if not (self.password and self.logged_in):
+            return
+        try:
+            async with asyncio.timeout(5):
+                async with self.session.get(
+                    f"{self.base_url}/rr_disconnect", headers=self._headers()
+                ):
+                    pass
+        except (aiohttp.ClientError, TimeoutError):
+            pass
+        self.logged_in = False
+        self.session_key = None
+
+    async def get_status(self, key=None, flags=None):
         """Send a get request, and return the response as a dict.
 
         Connection problems raise UpdateFailed without logging: the
         DataUpdateCoordinator logs the first failure once, stays quiet while
         the printer is off, and logs once when it comes back.
         """
+        params = None
         if self.config_entry.data[CONF_STANDALONE]:
-            url = f"{self.status_api_url}?key={key}"
-        else:
-            url = self.status_api_url
-        _LOGGER.debug("URL: %s", url)
+            params = {"key": key}
+            if flags:
+                params["flags"] = flags
+        _LOGGER.debug("URL: %s params: %s", self.status_api_url, params)
 
         try:
             async with asyncio.timeout(10):
-                async with aiohttp.ClientSession() as session:
-                    # send identification if required
-                    if self.identification_path:
-                        async with session.get(
-                            f"{self.base_url}{self.identification_path}",
-                            headers=CONF_JSON_HEADER,
-                        ) as response:
-                            response.raise_for_status()
-                    async with session.get(url, headers=CONF_JSON_HEADER) as response:
-                        response.raise_for_status()
-                        data = await response.json()
+                data = await self._get_json(self.status_api_url, params)
         except aiohttp.ClientResponseError as err:
             # Never put the URL in the message: it may contain the password
             self.printer_online = False
+            self.logged_in = False
             raise UpdateFailed(
                 f"Duet3D board at {self.base_url} answered HTTP {err.status}"
             ) from None
@@ -239,6 +343,7 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
             if self.printer_online:
                 _LOGGER.debug("Duet3D board went offline: %s", err)
             self.printer_online = False
+            self.logged_in = False
             raise UpdateFailed(
                 f"Duet3D board unreachable at {self.base_url}: {err or type(err).__name__}"
             ) from err
@@ -250,14 +355,17 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
     async def _async_update_data(self):
         """Update printer data via API"""
         if self.config_entry.data[CONF_STANDALONE]:
+            # A few grouped requests instead of one per sensor
+            model = {}
+            for key in STANDALONE_MODEL_KEYS:
+                answer = await self.get_status(key, STANDALONE_MODEL_FLAGS)
+                model[key] = answer.get("result") if isinstance(answer, dict) else None
+            status_data = {}
             for sensor_name, sensor_info in SENSOR_TYPES.items():
-                json_path = sensor_info["json_path"]
-                json_path = json_path.replace("status.", "")
-                sensor_data = await self.get_status(json_path)
-                if self.status_data is not None and "result" in sensor_data:
-                    self.status_data[sensor_name] = sensor_data["result"]
-                else:
-                    self.status_data[sensor_name] = ""
+                path = sensor_info["json_path"].replace("status.", "", 1)
+                value = _extract_from_model(model, path)
+                status_data[sensor_name] = "" if value is _MISSING else value
+            self.status_data = status_data
             return {"status": self.status_data, "last_read_time": dt_util.utcnow()}
         else:
             printer_status = await self.get_status()
