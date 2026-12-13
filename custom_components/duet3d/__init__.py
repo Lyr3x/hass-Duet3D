@@ -1,10 +1,8 @@
 """Support for monitoring Duet 3D printers."""
 import logging
-import requests
 import voluptuous as vol
 import aiohttp
 import asyncio
-import async_timeout
 import homeassistant.helpers.config_validation as cv
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
@@ -49,6 +47,13 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.LIGHT, Platform.CAMERA]
 
 
+def _first_str(value):
+    """RRF returns boards[].x as a list (one item per board): keep the main board."""
+    if isinstance(value, list):
+        value = value[0] if value else None
+    return None if value is None else str(value)
+
+
 def has_all_unique_names(value):
     """Validate that printers have an unique name."""
     names = [util_slugify(printer["name"]) for printer in value]
@@ -86,17 +91,17 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry):
             hass, config_entry, config_entry.data[CONF_INTERVAL]
         )
         if config_entry.data[CONF_STANDALONE]:
-            _LOGGER.info("Using standalone mode")
+            _LOGGER.debug("Using standalone mode")
             try:
                 firmwareVersion = await coordinator.get_status(
                     "boards[].firmwareVersion"
                 )
-                coordinator.firmware_version = firmwareVersion["result"]
+                coordinator.firmware_version = _first_str(firmwareVersion.get("result"))
 
                 board_model = await coordinator.get_status("boards[].name")
-                coordinator.board_model = board_model["result"]
-            except (KeyError, TypeError):
-                _LOGGER.error("Failed to extract data for sensor")
+                coordinator.board_model = _first_str(board_model.get("result"))
+            except (KeyError, TypeError, AttributeError):
+                _LOGGER.warning("Could not read board model / firmware version")
         else:
             coordinator.data["status"] = await coordinator.get_status()
             coordinator.firmware_version = coordinator.get_value_from_json(
@@ -110,10 +115,10 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry):
                 coordinator.data["status"], "boards", "software", "model", None
             )
 
-    except requests.exceptions.RequestException as conn_err:
-        _LOGGER.error("Error setting up Duet API: %r", conn_err)
-        coordinator.printer_online = False
-        raise ConfigEntryNotReady from conn_err
+    except UpdateFailed as err:
+        raise ConfigEntryNotReady(str(err)) from err
+    # Fetch data once before creating entities so they start with real values
+    await coordinator.async_config_entry_first_refresh()
     hass.data[DOMAIN][config_entry.entry_id] = {"coordinator": coordinator}
 
     # register Duet3D API services
@@ -145,6 +150,7 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name=f"duet3d-{config_entry.entry_id}",
             update_interval=timedelta(seconds=interval),
         )
@@ -162,13 +168,13 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
                 config_entry.data[CONF_PORT]
         )
         
+        self.identification_path = None
         if self.config_entry.data[CONF_STANDALONE]:
             self.status_api_url = self.base_url+CONF_STANDALONE_API
             #if standalone and has password
-            password = config_entry.data[CONF_PASSWORD]
-            if(len(password)>0):
+            password = config_entry.data.get(CONF_PASSWORD, "")
+            if password:
                 self.identification_path = "/rr_connect?password=" + password
-                _LOGGER.warning("connection path: " + self.identification_path)
         else:
             self.status_api_url = "http{0}://{1}:{2}{3}{4}".format(
                 "s" if self.config_entry.data[CONF_SSL] else "",
@@ -177,8 +183,8 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
                 CONF_SBC_API,
                 CONF_SBC_STATUS_PATH,
             )
-        self.firmware_version = (None,)
-        self.board_model = (None,)
+        self.firmware_version = None
+        self.board_model = None
         self.status_data = {}
 
 
@@ -198,54 +204,48 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
         return tools
 
     async def get_status(self, key=None):
-        """Send a get request, and return the response as a dict."""
-        
-        
-        # Only query the API at most every 30 seconds
+        """Send a get request, and return the response as a dict.
+
+        Connection problems raise UpdateFailed without logging: the
+        DataUpdateCoordinator logs the first failure once, stays quiet while
+        the printer is off, and logs once when it comes back.
+        """
         if self.config_entry.data[CONF_STANDALONE]:
             url = f"{self.status_api_url}?key={key}"
         else:
             url = self.status_api_url
         _LOGGER.debug("URL: %s", url)
 
-        # send identification if required
         try:
-            if (len(self.config_entry.data[CONF_PASSWORD])>0) :
-                connection_url = f"{self.base_url}{self.identification_path}"
-                async with async_timeout.timeout(10):
-                    async with aiohttp.ClientSession() as session:
+            async with asyncio.timeout(10):
+                async with aiohttp.ClientSession() as session:
+                    # send identification if required
+                    if self.identification_path:
                         async with session.get(
-                            connection_url, headers=CONF_JSON_HEADER
+                            f"{self.base_url}{self.identification_path}",
+                            headers=CONF_JSON_HEADER,
                         ) as response:
                             response.raise_for_status()
-        except:
-                _LOGGER.error("Could not identify user to 3d printer")
-
-        try:
-            async with async_timeout.timeout(10):
-                async with aiohttp.ClientSession() as session:
                     async with session.get(url, headers=CONF_JSON_HEADER) as response:
                         response.raise_for_status()
                         data = await response.json()
-                        self.status_last_reading = data
-                        self.printer_online = True
-                        if self.printer_online:
-                            self.status_error_logged = False
-                        return data
-        except aiohttp.ClientConnectorError as conn_exc:
-            log_string = "Failed to connect to Duet3D board" + "  Error: %s" % (
-                conn_exc
-            )
-            # Only log the first failure
-            log_string = "Endpoint: status " + log_string
-            if not self.status_error_logged:
-                _LOGGER.error(log_string)
-                self.status_error_logged = True
+        except aiohttp.ClientResponseError as err:
+            # Never put the URL in the message: it may contain the password
             self.printer_online = False
-            raise ConfigEntryNotReady(conn_exc) from conn_exc
-        except asyncio.TimeoutError as timeout_exc:
+            raise UpdateFailed(
+                f"Duet3D board at {self.base_url} answered HTTP {err.status}"
+            ) from None
+        except (aiohttp.ClientError, TimeoutError) as err:
+            if self.printer_online:
+                _LOGGER.debug("Duet3D board went offline: %s", err)
             self.printer_online = False
-            raise UpdateFailed(timeout_exc) from timeout_exc
+            raise UpdateFailed(
+                f"Duet3D board unreachable at {self.base_url}: {err or type(err).__name__}"
+            ) from err
+
+        self.status_last_reading = data
+        self.printer_online = True
+        return data
 
     async def _async_update_data(self):
         """Update printer data via API"""

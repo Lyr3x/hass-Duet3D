@@ -6,6 +6,7 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
+from homeassistant.components import persistent_notification
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -19,6 +20,7 @@ NOTIFICATION_ID = "duet3d_notification"
 NOTIFICATION_TITLE = "Duet3d sensor setup error"
 
 from .const import (
+    CONF_NAME,
     DOMAIN,
     SENSOR_TYPES,
     PRINTER_STATUS,
@@ -41,7 +43,8 @@ async def async_setup_entry(
     assert device_id is not None
 
     if not tools:
-        hass.components.persistent_notification.async_create(
+        persistent_notification.async_create(
+            hass,
             "Your printer appears to be offline.<br />"
             "If you do not want to have your printer on <br />"
             " at all times, and you would like to monitor <br /> "
@@ -122,7 +125,7 @@ class DuetPrintSensorBase(CoordinatorEntity[DuetDataUpdateCoordinator], SensorEn
         """Initialize a new Duet3D sensor."""
         super().__init__(coordinator)
         self._device_id = device_id
-        self._attr_name = f"{self.device_info['name']} {sensor_name}"
+        self._attr_name = f"{coordinator.config_entry.data[CONF_NAME]} {sensor_name}"
         self._attr_unique_id = device_id
         self.sensor_name = sensor_name
 

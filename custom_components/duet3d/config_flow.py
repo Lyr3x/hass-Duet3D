@@ -7,10 +7,8 @@ import homeassistant.helpers.config_validation as cv
 from homeassistant.const import CONF_HOST, CONF_PORT, CONF_SSL, CONF_PASSWORD
 from homeassistant.data_entry_flow import FlowResult
 from typing import Any
-from homeassistant.helpers.typing import UNDEFINED
 import aiohttp
 import asyncio
-import async_timeout
 from aiohttp.client_exceptions import ClientError
 
 from .const import (
@@ -66,7 +64,7 @@ def _schema_with_defaults(
 
 async def test_sbc_connection(base_url) -> str:
     connection_url = f"{base_url}/connect"
-    async with async_timeout.timeout(10):
+    async with asyncio.timeout(10):
         async with aiohttp.ClientSession() as session:
             async with session.get(
                 connection_url, headers=CONF_JSON_HEADER
@@ -77,7 +75,7 @@ async def test_sbc_connection(base_url) -> str:
 
 async def test_standalone_connection(base_url, password) -> str:
     connection_url = f"{base_url}/rr_connect?password={password}"
-    async with async_timeout.timeout(10):
+    async with asyncio.timeout(10):
         async with aiohttp.ClientSession() as session:
             async with session.get(
                 connection_url, headers=CONF_JSON_HEADER
@@ -152,25 +150,22 @@ class Duet3dConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         config_entry: config_entries.ConfigEntry,
     ) -> config_entries.OptionsFlow:
         """Create the options flow."""
-        return Duet3dOptionsFlow(config_entry)
+        return Duet3dOptionsFlow()
 
 
 class Duet3dOptionsFlow(config_entries.OptionsFlow):
     """Options flow for Duet3D Printer integration."""
 
-    def __init__(self, config_entry) -> None:
-        self.config_entry = config_entry
-        self.title: str | None = None
+    title: str | None = None
 
     @callback
     def finish_flow(self) -> FlowResult:
         """Update the ConfigEntry and finish the flow."""
         new_data = self.config_entry.data | self.new_entry_data
-        self.hass.config_entries.async_update_entry(
-            self.config_entry,
-            data=new_data,
-            title=self.title or UNDEFINED,
-        )
+        update_kwargs = {"data": new_data}
+        if self.title:
+            update_kwargs["title"] = self.title
+        self.hass.config_entries.async_update_entry(self.config_entry, **update_kwargs)
         return self.async_create_entry(title="", data={})
 
     async def async_step_init(

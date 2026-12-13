@@ -60,7 +60,7 @@ class Duet3DLightBase(CoordinatorEntity[DuetDataUpdateCoordinator], LightEntity)
         """Initialize the light."""
         super().__init__(coordinator)
         self._device_id = device_id
-        self._attr_name = f"{self.device_info['name']} {light_name}"
+        self._attr_name = f"{coordinator.config_entry.data[CONF_NAME]} {light_name}"
         self._attr_unique_id = device_id
 
     @property

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import aiohttp
-import async_timeout
 import homeassistant.util.dt as dt_util
 
 import voluptuous as vol
@@ -49,7 +48,7 @@ def async_register_services(hass: HomeAssistant, config_entry: ConfigEntry) -> N
             )
         try:
             async with aiohttp.ClientSession() as session:
-                with async_timeout.timeout(10):
+                async with asyncio.timeout(10):
                     if config_entry.data[CONF_STANDALONE]:
                         params = {"gcode": call.data[ATTR_GCODE]}
 

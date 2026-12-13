@@ -11,6 +11,7 @@ from PIL import Image
 
 _LOGGER = logging.getLogger(__name__)
 from .const import (
+    CONF_NAME,
     DOMAIN,
     SENSOR_TYPES,
 )
@@ -46,7 +47,7 @@ class DuetThumbnailCamera(CoordinatorEntity[DuetDataUpdateCoordinator], Camera):
         Camera.__init__(self)
         CoordinatorEntity.__init__(self, coordinator)
         self._device_id = device_id
-        self._attr_name = f"{self.device_info['name']} {camera_name}"
+        self._attr_name = f"{coordinator.config_entry.data[CONF_NAME]} {camera_name}"
         self._attr_unique_id = device_id
         self.camera_name = camera_name
         self.last_thumbnail_data = ""
@@ -63,7 +64,7 @@ class DuetThumbnailCamera(CoordinatorEntity[DuetDataUpdateCoordinator], Camera):
         job_thumbnail = self.coordinator.get_sensor_state(
             SENSOR_TYPES[self.camera_name]["json_path"], self.camera_name
         )
-        return len(job_thumbnail) > 0
+        return bool(job_thumbnail)
 
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
