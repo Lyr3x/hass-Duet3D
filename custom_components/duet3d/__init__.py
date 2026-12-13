@@ -189,6 +189,13 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry):
     # register Duet3D API services
     async_register_services(hass, config_entry)
 
+    # digital twin: the card downloads the toolpath here (HA login required)
+    if not hass.data[DOMAIN].get("toolpath_view"):
+        from .views import DuetToolpathView
+
+        hass.http.register_view(DuetToolpathView())
+        hass.data[DOMAIN]["toolpath_view"] = True
+
     await hass.config_entries.async_forward_entry_setups(config_entry, PLATFORMS)
     config_entry.async_on_unload(config_entry.add_update_listener(update_listener))
     return True
@@ -204,6 +211,8 @@ async def async_unload_entry(hass, entry):
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+        if coordinator._toolpath_task and not coordinator._toolpath_task.done():
+            coordinator._toolpath_task.cancel()
         await coordinator.async_disconnect()
         del hass.data[DOMAIN][entry.entry_id]
     return unload_ok
@@ -256,6 +265,11 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
         self.board_model = None
         self.status_data = {}
         self.thumbnail_cache = {}
+        # digital twin: toolpath of the current job file
+        self.toolpath_file = None
+        self.toolpath_status = "none"  # none / loading / ready / error
+        self.toolpath_data = None
+        self._toolpath_task = None
         self._last_state = None
         self._last_file = None
 
@@ -401,6 +415,7 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
         """Fire duet3d_print_started / finished / failed on state changes."""
         self._last_state = self.value("Current State")
         self._adjust_interval(self._last_state)
+        self._async_maybe_load_toolpath(self._last_state, self.value("File Name"))
         self._last_file = self.value("File Name")
         self.config_entry.async_on_unload(
             self.async_add_listener(self._async_check_print_events)
@@ -412,6 +427,7 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
             return
         state = self.value("Current State")
         self._adjust_interval(state)
+        self._async_maybe_load_toolpath(state, self.value("File Name"))
         file_name = self.value("File Name") or self._last_file
         previous = self._last_state
         self._last_state = state
@@ -441,6 +457,67 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
             interval = min(interval, PRINTING_INTERVAL)
         if self.update_interval != timedelta(seconds=interval):
             self.update_interval = timedelta(seconds=interval)
+
+    @callback
+    def _async_maybe_load_toolpath(self, state, file_name):
+        """Download + parse the job file once per job (background task)."""
+        if state not in JOB_STATES or not file_name:
+            return
+        if file_name == self.toolpath_file and self.toolpath_status in ("loading", "ready"):
+            return
+        if self._toolpath_task and not self._toolpath_task.done():
+            self._toolpath_task.cancel()
+        self.toolpath_file = file_name
+        self.toolpath_status = "loading"
+        self.toolpath_data = None
+        self._toolpath_task = self.config_entry.async_create_background_task(
+            self.hass, self._async_load_toolpath(file_name), "duet3d toolpath"
+        )
+
+    async def _async_download(self, file_name) -> bytes:
+        """Read a file of the board (G-code files can be a few MB)."""
+        if self.config_entry.data[CONF_STANDALONE]:
+            url = self.base_url + "/rr_download"
+            params = {"name": file_name}
+        else:
+            path = file_name.split(":", 1)[-1].lstrip("/")
+            url = f"{self.base_url}{CONF_SBC_API}/file/{path}"
+            params = None
+        for attempt in range(2):
+            if self.password and not self.logged_in:
+                await self._login()
+            async with self.session.get(
+                url, params=params, headers=self._headers()
+            ) as response:
+                if response.status == 401 and self.password and attempt == 0:
+                    self.logged_in = False
+                    continue
+                response.raise_for_status()
+                return await response.read()
+        raise aiohttp.ClientError("Unauthorized")
+
+    async def _async_load_toolpath(self, file_name):
+        from .toolpath import build_toolpath
+
+        try:
+            async with asyncio.timeout(600):
+                data = await self._async_download(file_name)
+            toolpath = await self.hass.async_add_executor_job(
+                build_toolpath, data, file_name
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - never break the integration
+            _LOGGER.warning("Could not build the toolpath of %s: %s", file_name, err)
+            if self.toolpath_file == file_name:
+                self.toolpath_status = "error"
+                self.async_update_listeners()
+            return
+        if self.toolpath_file == file_name:
+            self.toolpath_data = toolpath
+            self.toolpath_status = "ready"
+            _LOGGER.debug("Toolpath of %s ready (%d bytes)", file_name, len(toolpath))
+            self.async_update_listeners()
 
     async def async_send_gcode(self, code: str):
         """Send G-code (standalone: rr_gcode with the shared session)."""

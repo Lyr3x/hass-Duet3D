@@ -1,15 +1,19 @@
 {
   "domain": "duet3d",
   "name": "Duet3D Printer",
-  "codeowners": ["@Lyr3x"],
+  "codeowners": [
+    "@Lyr3x"
+  ],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": [
+    "http"
+  ],
   "documentation": "https://github.com/Lyr3x/hass-Duet3D",
   "homekit": {},
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/Lyr3x/hass-Duet3D/issues",
   "requirements": [],
   "ssdp": [],
-  "version": "v0.2.1",
+  "version": "v0.3.0",
   "zeroconf": []
 }

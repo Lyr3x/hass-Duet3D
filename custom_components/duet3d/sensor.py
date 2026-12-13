@@ -547,6 +547,10 @@ class DuetFileProgressSensor(DuetPrintSensorBase):
             "file_path": file_path,
             "current_layer": self.coordinator.value("Current Layer"),
             "total_layers": self.coordinator.value("Total Layers"),
+            # digital twin (card): where to download the toolpath, and its state
+            "toolpath_url": f"duet3d/{self.coordinator.config_entry.entry_id}/toolpath",
+            "toolpath_status": self.coordinator.toolpath_status,
+            "toolpath_file": self.coordinator.toolpath_file,
         }
 
     @property
