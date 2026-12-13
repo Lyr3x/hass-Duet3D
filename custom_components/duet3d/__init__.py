@@ -269,6 +269,7 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
         self.toolpath_file = None
         self.toolpath_status = "none"  # none / loading / ready / error
         self.toolpath_data = None
+        self.toolpath_profile = None
         self._toolpath_task = None
         self._last_state = None
         self._last_file = None
@@ -470,6 +471,7 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
         self.toolpath_file = file_name
         self.toolpath_status = "loading"
         self.toolpath_data = None
+        self.toolpath_profile = None
         self._toolpath_task = self.config_entry.async_create_background_task(
             self.hass, self._async_load_toolpath(file_name), "duet3d toolpath"
         )
@@ -502,7 +504,7 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             async with asyncio.timeout(600):
                 data = await self._async_download(file_name)
-            toolpath = await self.hass.async_add_executor_job(
+            toolpath, profile = await self.hass.async_add_executor_job(
                 build_toolpath, data, file_name
             )
         except asyncio.CancelledError:
@@ -515,6 +517,7 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
             return
         if self.toolpath_file == file_name:
             self.toolpath_data = toolpath
+            self.toolpath_profile = profile
             self.toolpath_status = "ready"
             _LOGGER.debug("Toolpath of %s ready (%d bytes)", file_name, len(toolpath))
             self.async_update_listeners()

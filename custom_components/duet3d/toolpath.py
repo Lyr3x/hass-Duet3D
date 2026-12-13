@@ -121,8 +121,32 @@ def _simplify(points, tolerance):
     return kept
 
 
-def build_toolpath(data: bytes, file_name: str) -> bytes:
-    """Parse G-code and return the gzip-compressed binary toolpath."""
+MAX_PROFILE_ROWS = 120
+
+
+def front_profile(paths, rows=MAX_PROFILE_ROWS):
+    """Front silhouette of the part: [[z, xmin, xmax], ...] (at most rows)."""
+    by_z: dict[float, list[float]] = {}
+    for _, points in paths:
+        z = points[0][2]
+        lo_hi = by_z.setdefault(z, [math.inf, -math.inf])
+        for px, _, _ in points:
+            if px < lo_hi[0]:
+                lo_hi[0] = px
+            if px > lo_hi[1]:
+                lo_hi[1] = px
+    layers = sorted(by_z.items())
+    if len(layers) > rows:
+        step = len(layers) / rows
+        picked = [layers[int(i * step)] for i in range(rows)]
+        if picked[-1] is not layers[-1]:
+            picked[-1] = layers[-1]
+        layers = picked
+    return [[round(z, 2), round(lo, 1), round(hi, 1)] for z, (lo, hi) in layers]
+
+
+def build_toolpath(data: bytes, file_name: str):
+    """Parse G-code: return (gzip-compressed binary toolpath, front profile)."""
     paths, size = parse_gcode(data)
 
     tolerance = 0.0
@@ -187,4 +211,4 @@ def build_toolpath(data: bytes, file_name: str) -> bytes:
     )
     if array.array("I", [1]).tobytes()[0] != 1:  # big-endian host
         raise RuntimeError("Big-endian hosts are not supported")
-    return gzip.compress(body, compresslevel=6)
+    return gzip.compress(body, compresslevel=6), front_profile(paths)

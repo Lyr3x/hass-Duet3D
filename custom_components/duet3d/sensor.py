@@ -520,6 +520,11 @@ class DuetAxisSensor(DuetPrintSensorBase):
 class DuetFileProgressSensor(DuetPrintSensorBase):
     """Progress by position in the G-code file (what DWC calls 'file')."""
 
+    # the card needs them live, the history does not (state changes every 5 s)
+    _unrecorded_attributes = frozenset(
+        {"toolpath_url", "toolpath_status", "toolpath_file", "toolpath_profile"}
+    )
+
     _attr_native_unit_of_measurement = PERCENTAGE
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_suggested_display_precision = 1
@@ -551,6 +556,8 @@ class DuetFileProgressSensor(DuetPrintSensorBase):
             "toolpath_url": f"duet3d/{self.coordinator.config_entry.entry_id}/toolpath",
             "toolpath_status": self.coordinator.toolpath_status,
             "toolpath_file": self.coordinator.toolpath_file,
+            # front silhouette [[z, xmin, xmax], ...] for the 2D view of the card
+            "toolpath_profile": self.coordinator.toolpath_profile,
         }
 
     @property
