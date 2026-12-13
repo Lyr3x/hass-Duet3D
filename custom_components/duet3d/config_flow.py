@@ -51,9 +51,7 @@ def _schema_with_defaults(
             vol.Optional(CONF_PASSWORD, default=password): str,
             vol.Required(CONF_PORT, default=port): cv.port,
             vol.Required(CONF_INTERVAL, default=update_interval): int,
-            vol.Required(CONF_NUMBER_OF_TOOLS, default=number_of_tools): vol.Schema(
-                cv.positive_int
-            ),
+            vol.Required(CONF_NUMBER_OF_TOOLS, default=number_of_tools): cv.positive_int,
             vol.Optional(CONF_BED, default=has_bed): bool,
             vol.Optional(CONF_LIGHT, default=has_light): bool,
             vol.Optional(CONF_STANDALONE, default=use_standalone): bool,
