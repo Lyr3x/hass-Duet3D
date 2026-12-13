@@ -4,7 +4,7 @@ import voluptuous as vol
 import aiohttp
 import asyncio
 import homeassistant.helpers.config_validation as cv
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.util import slugify as util_slugify
 from homeassistant.helpers.update_coordinator import (
@@ -12,7 +12,7 @@ from homeassistant.helpers.update_coordinator import (
     UpdateFailed,
 )
 from homeassistant.helpers.entity import DeviceInfo
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 import homeassistant.util.dt as dt_util
 from typing import cast
@@ -44,10 +44,23 @@ from .const import (
     CONF_JSON_HEADER,
     STANDALONE_MODEL_KEYS,
     STANDALONE_MODEL_FLAGS,
+    CONF_STANDALONE_GCODE_PATH,
+    CONF_SBC_GCODE_PATH,
+    CONF_TEXT_PLAIN_HEADER,
+    JOB_STATES,
+    EVENT_PRINT_STARTED,
+    EVENT_PRINT_FINISHED,
+    EVENT_PRINT_FAILED,
 )
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.LIGHT, Platform.CAMERA]
+PLATFORMS = [
+    Platform.BINARY_SENSOR,
+    Platform.BUTTON,
+    Platform.SENSOR,
+    Platform.LIGHT,
+    Platform.CAMERA,
+]
 
 
 def _first_str(value):
@@ -169,6 +182,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry):
         raise ConfigEntryNotReady(str(err)) from err
     # Fetch data once before creating entities so they start with real values
     await coordinator.async_config_entry_first_refresh()
+    coordinator.track_print_events()
     hass.data[DOMAIN][config_entry.entry_id] = {"coordinator": coordinator}
 
     # register Duet3D API services
@@ -240,6 +254,9 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
         self.firmware_version = None
         self.board_model = None
         self.status_data = {}
+        self.thumbnail_cache = {}
+        self._last_state = None
+        self._last_file = None
 
 
     def get_tools(self):
@@ -371,6 +388,97 @@ class DuetDataUpdateCoordinator(DataUpdateCoordinator):
             printer_status = await self.get_status()
             if printer_status is not None:
                 return {"status": printer_status, "last_read_time": dt_util.utcnow()}
+
+    def value(self, sensor_name):
+        """Value of a SENSOR_TYPES entry, in standalone and SBC mode."""
+        value = self.get_sensor_state(
+            SENSOR_TYPES[sensor_name]["json_path"], sensor_name
+        )
+        return None if value == "" else value
+
+    def track_print_events(self):
+        """Fire duet3d_print_started / finished / failed on state changes."""
+        self._last_state = self.value("Current State")
+        self._last_file = self.value("File Name")
+        self.config_entry.async_on_unload(
+            self.async_add_listener(self._async_check_print_events)
+        )
+
+    @callback
+    def _async_check_print_events(self):
+        if not self.last_update_success or not self.data:
+            return
+        state = self.value("Current State")
+        file_name = self.value("File Name") or self._last_file
+        previous = self._last_state
+        self._last_state = state
+        if file_name:
+            self._last_file = file_name
+        if state is None or previous is None or state == previous:
+            return
+        data = {
+            "entry_id": self.config_entry.entry_id,
+            "name": self.config_entry.data[CONF_NAME],
+            "file": file_name,
+        }
+        if previous not in JOB_STATES and state in ("processing", "simulating"):
+            self.hass.bus.async_fire(EVENT_PRINT_STARTED, data)
+        elif previous in JOB_STATES and state not in JOB_STATES:
+            if self.value("Last File Cancelled"):
+                self.hass.bus.async_fire(EVENT_PRINT_FAILED, {**data, "reason": "cancelled"})
+            elif self.value("Last File Aborted"):
+                self.hass.bus.async_fire(EVENT_PRINT_FAILED, {**data, "reason": "aborted"})
+            else:
+                self.hass.bus.async_fire(EVENT_PRINT_FINISHED, data)
+
+    async def async_send_gcode(self, code: str):
+        """Send G-code (standalone: rr_gcode with the shared session)."""
+        try:
+            async with asyncio.timeout(10):
+                if self.config_entry.data[CONF_STANDALONE]:
+                    await self._get_json(
+                        self.base_url + CONF_STANDALONE_GCODE_PATH, {"gcode": code}
+                    )
+                else:
+                    async with self.session.post(
+                        self.base_url + CONF_SBC_API + CONF_SBC_GCODE_PATH,
+                        data=code,
+                        headers=CONF_TEXT_PLAIN_HEADER,
+                    ) as response:
+                        response.raise_for_status()
+        except (TimeoutError, aiohttp.ClientError) as error:
+            self.logged_in = False
+            raise HomeAssistantError(
+                f"Error sending G-code to the Duet3D board at {self.base_url}: {error}"
+            ) from error
+
+    async def async_get_thumbnail(self, file_name, offset):
+        """Read one file thumbnail with rr_thumbnail (standalone)."""
+        cache_key = (file_name, offset)
+        if cache_key in self.thumbnail_cache:
+            return self.thumbnail_cache[cache_key]
+        chunks = []
+        next_offset = offset
+        try:
+            async with asyncio.timeout(30):
+                for _ in range(200):  # safety: ~200 chunks max
+                    answer = await self._get_json(
+                        self.base_url + "/rr_thumbnail",
+                        {"name": file_name, "offset": str(next_offset)},
+                    )
+                    if not isinstance(answer, dict) or answer.get("err", 0):
+                        return None
+                    chunks.append(answer.get("data") or "")
+                    next_offset = answer.get("next", 0)
+                    if not next_offset:
+                        break
+        except (TimeoutError, aiohttp.ClientError) as error:
+            _LOGGER.debug("Could not read thumbnail: %s", error)
+            return None
+        data = "".join(chunks)
+        # keep only the thumbnails of the current file
+        self.thumbnail_cache = {cache_key: data}
+        return data
 
     def get_sensor_state(self, json_path=None, sensor_name=None):
         if self.config_entry.data[CONF_STANDALONE]:

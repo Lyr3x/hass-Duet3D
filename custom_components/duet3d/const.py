@@ -70,7 +70,27 @@ SENSOR_TYPES = {
     "Current Layer": {"json_path": "status.job.layer"},
     "Total Layers": {"json_path": "status.job.file.numLayers"},
     "File Name": {"json_path": "status.job.file.fileName"},
+    # Digital twin (v0.2.0)
+    "File Position": {"json_path": "status.job.filePosition"},
+    "File Size": {"json_path": "status.job.file.size"},
+    "Last File Aborted": {"json_path": "status.job.lastFileAborted"},
+    "Last File Cancelled": {"json_path": "status.job.lastFileCancelled"},
+    "Display Message": {"json_path": "status.state.displayMessage"},
 }
+
+# States where a print job is running (for events and buttons)
+JOB_STATES = {
+    "processing",
+    "simulating",
+    "pausing",
+    "paused",
+    "resuming",
+    "cancelling",
+    "changingTool",
+}
+EVENT_PRINT_STARTED = "duet3d_print_started"
+EVENT_PRINT_FINISHED = "duet3d_print_finished"
+EVENT_PRINT_FAILED = "duet3d_print_failed"
 
 PRINTER_STATUS = {
     "starting",

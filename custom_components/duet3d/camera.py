@@ -50,8 +50,8 @@ class DuetThumbnailCamera(CoordinatorEntity[DuetDataUpdateCoordinator], Camera):
         self._attr_name = f"{coordinator.config_entry.data[CONF_NAME]} {camera_name}"
         self._attr_unique_id = device_id
         self.camera_name = camera_name
-        self.last_thumbnail_data = ""
-        self.last_image: bytes
+        self.last_thumbnail_data = b""
+        self.last_image: bytes | None = None
 
     @property
     def device_info(self):
@@ -69,21 +69,46 @@ class DuetThumbnailCamera(CoordinatorEntity[DuetDataUpdateCoordinator], Camera):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """Return a still image response from the camera."""
-        thumbnail_info_json_path = SENSOR_TYPES[self.camera_name]["json_path"]
-        thumbnail_info = self.coordinator.get_sensor_state(
-            thumbnail_info_json_path, self.camera_name
+        """Return the biggest thumbnail of the current file."""
+        thumbnails = self.coordinator.value(self.camera_name)
+        if not isinstance(thumbnails, list) or not thumbnails:
+            return None
+        thumbnail = max(
+            (t for t in thumbnails if isinstance(t, dict)),
+            key=lambda t: (t.get("width") or 0) * (t.get("height") or 0),
+            default=None,
         )
-        if self.available:
-            thumbnail_data = base64.b64decode(thumbnail_info[0]["data"])
-            if b"qoi" in thumbnail_data:
-                thumbnail_data = self.convert_qoi_to_jpeg(thumbnail_data)
-
-            if self.last_thumbnail_data == thumbnail_data:
-                return self.last_image
-
-            self.last_image = thumbnail_data
+        if thumbnail is None:
+            return None
+        encoded = thumbnail.get("data")
+        if not encoded and thumbnail.get("offset") is not None:
+            # RRF standalone does not send the image in the object model:
+            # read it from the file with rr_thumbnail (cached per file)
+            file_name = self.coordinator.value("File Name")
+            if not file_name:
+                return None
+            encoded = await self.coordinator.async_get_thumbnail(
+                file_name, thumbnail["offset"]
+            )
+        if not encoded:
+            return None
+        try:
+            image = base64.b64decode(encoded)
+        except ValueError:
+            _LOGGER.debug("Thumbnail is not valid base64")
+            return None
+        if image == self.last_thumbnail_data:
             return self.last_image
+        self.last_thumbnail_data = image
+        if image[:4] == b"qoif" or (thumbnail.get("format") or "").lower() == "qoi":
+            image = await self.hass.async_add_executor_job(self.convert_qoi_to_jpeg, image)
+            self.content_type = "image/jpeg"
+        elif image[:8] == b"\x89PNG\r\n\x1a\n":
+            self.content_type = "image/png"
+        else:
+            self.content_type = "image/jpeg"
+        self.last_image = image
+        return image
 
     def convert_qoi_to_jpeg(self, qoi_data):
         # Load QOI image from bytes
