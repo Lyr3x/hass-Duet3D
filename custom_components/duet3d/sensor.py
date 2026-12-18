@@ -6,11 +6,12 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
+from homeassistant.components import persistent_notification
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, UnitOfTemperature
+from homeassistant.const import PERCENTAGE, UnitOfLength, UnitOfTemperature
 from . import DuetDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -19,6 +20,7 @@ NOTIFICATION_ID = "duet3d_notification"
 NOTIFICATION_TITLE = "Duet3d sensor setup error"
 
 from .const import (
+    CONF_NAME,
     DOMAIN,
     SENSOR_TYPES,
     PRINTER_STATUS,
@@ -41,7 +43,8 @@ async def async_setup_entry(
     assert device_id is not None
 
     if not tools:
-        hass.components.persistent_notification.async_create(
+        persistent_notification.async_create(
+            hass,
             "Your printer appears to be offline.<br />"
             "If you do not want to have your printer on <br />"
             " at all times, and you would like to monitor <br /> "
@@ -106,6 +109,12 @@ async def async_setup_entry(
         DuetCurrentLayerSensor(coordinator, "Current Layer", device_id),
         DuetTotalLayersSensor(coordinator, "Total Layers", device_id),
         DuetFileNameSensor(coordinator, "File Name", device_id),
+        # Digital twin (v0.2.0)
+        DuetAxisSensor(coordinator, "X", device_id),
+        DuetAxisSensor(coordinator, "Y", device_id),
+        DuetAxisSensor(coordinator, "Z", device_id),
+        DuetFileProgressSensor(coordinator, "File Progress", device_id),
+        DuetDisplayMessageSensor(coordinator, "Display Message", device_id),
     ]
     async_add_entities(entities)
 
@@ -122,7 +131,7 @@ class DuetPrintSensorBase(CoordinatorEntity[DuetDataUpdateCoordinator], SensorEn
         """Initialize a new Duet3D sensor."""
         super().__init__(coordinator)
         self._device_id = device_id
-        self._attr_name = f"{self.device_info['name']} {sensor_name}"
+        self._attr_name = f"{coordinator.config_entry.data[CONF_NAME]} {sensor_name}"
         self._attr_unique_id = device_id
         self.sensor_name = sensor_name
 
@@ -452,4 +461,125 @@ class DuetFileNameSensor(DuetPrintSensorBase):
     @property
     def available(self) -> bool:
         """Return if entity is available."""
+        return self.coordinator.last_update_success
+
+
+class DuetAxisSensor(DuetPrintSensorBase):
+    """Position of one axis, in G-code coordinates (userPosition)."""
+
+    _attr_native_unit_of_measurement = UnitOfLength.MILLIMETERS
+    _attr_device_class = SensorDeviceClass.DISTANCE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 2
+
+    def __init__(
+        self, coordinator: DuetDataUpdateCoordinator, axis: str, device_id: str
+    ) -> None:
+        super().__init__(coordinator, f"Position {axis}", f"Position {axis}-{device_id}")
+        self._axis = axis
+        self._attr_icon = {
+            "X": "mdi:axis-x-arrow",
+            "Y": "mdi:axis-y-arrow",
+            "Z": "mdi:axis-z-arrow",
+        }[axis]
+
+    def _axis_info(self):
+        axes = self.coordinator.value("Position")
+        if not isinstance(axes, list):
+            return None
+        for axis in axes:
+            if isinstance(axis, dict) and axis.get("letter") == self._axis:
+                return axis
+        return None
+
+    @property
+    def native_value(self):
+        axis = self._axis_info()
+        if axis is None:
+            return None
+        value = axis.get("userPosition")
+        if value is None:
+            value = axis.get("machinePosition")
+        return value
+
+    @property
+    def extra_state_attributes(self):
+        axis = self._axis_info() or {}
+        return {
+            "machine_position": axis.get("machinePosition"),
+            "homed": axis.get("homed"),
+            "min": axis.get("min"),
+            "max": axis.get("max"),
+        }
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.last_update_success and self._axis_info() is not None
+
+
+class DuetFileProgressSensor(DuetPrintSensorBase):
+    """Progress by position in the G-code file (what DWC calls 'file')."""
+
+    # the card needs them live, the history does not (state changes every 5 s)
+    _unrecorded_attributes = frozenset(
+        {"toolpath_url", "toolpath_status", "toolpath_file", "toolpath_profile"}
+    )
+
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 1
+    _attr_icon = "mdi:file-percent-outline"
+
+    def __init__(
+        self, coordinator: DuetDataUpdateCoordinator, sensor_name: str, device_id: str
+    ) -> None:
+        super().__init__(coordinator, sensor_name, f"{sensor_name}-{device_id}")
+
+    @property
+    def native_value(self):
+        position = self.coordinator.value("File Position")
+        size = self.coordinator.value("File Size")
+        if not isinstance(position, (int, float)) or not isinstance(size, (int, float)) or size <= 0:
+            return 0
+        return round(min(100.0, position * 100.0 / size), 2)
+
+    @property
+    def extra_state_attributes(self):
+        file_path = self.coordinator.value("File Name")
+        return {
+            "file_position": self.coordinator.value("File Position"),
+            "file_size": self.coordinator.value("File Size"),
+            "file_path": file_path,
+            "current_layer": self.coordinator.value("Current Layer"),
+            "total_layers": self.coordinator.value("Total Layers"),
+            # digital twin (card): where to download the toolpath, and its state
+            "toolpath_url": f"duet3d/{self.coordinator.config_entry.entry_id}/toolpath",
+            "toolpath_status": self.coordinator.toolpath_status,
+            "toolpath_file": self.coordinator.toolpath_file,
+            # front silhouette [[z, xmin, xmax], ...] for the 2D view of the card
+            "toolpath_profile": self.coordinator.toolpath_profile,
+        }
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.last_update_success
+
+
+class DuetDisplayMessageSensor(DuetPrintSensorBase):
+    """Message shown by M117 (state.displayMessage)."""
+
+    _attr_icon = "mdi:message-text"
+
+    def __init__(
+        self, coordinator: DuetDataUpdateCoordinator, sensor_name: str, device_id: str
+    ) -> None:
+        super().__init__(coordinator, sensor_name, f"{sensor_name}-{device_id}")
+
+    @property
+    def native_value(self):
+        message = self.coordinator.value("Display Message")
+        return message[:255] if message else None
+
+    @property
+    def available(self) -> bool:
         return self.coordinator.last_update_success

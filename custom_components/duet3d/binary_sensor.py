@@ -8,7 +8,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from . import DuetDataUpdateCoordinator
 
-from .const import DOMAIN, SENSOR_TYPES
+from .const import CONF_NAME, DOMAIN, SENSOR_TYPES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ class DuetPrintSensorBase(
         """Initialize a new Duet3D sensor."""
         super().__init__(coordinator)
         self._device_id = device_id
-        self._attr_name = f"{self.device_info['name']} {sensor_name}"
+        self._attr_name = f"{coordinator.config_entry.data[CONF_NAME]} {sensor_name}"
         self._attr_unique_id = device_id
 
     @property

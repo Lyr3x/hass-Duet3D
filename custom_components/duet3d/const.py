@@ -22,6 +22,11 @@ CONF_STANDALONE_GCODE_PATH = "/rr_gcode"
 CONF_BASE_URL = "base_url"
 SERVICE_SEND_GCODE = "send_code"
 CONF_INTERVAL = "update_interval"
+# Standalone: one rr_model request per group instead of one per sensor.
+# d99 = full depth, v = verbose fields, n = keep nulls (same values as
+# the old per-sensor requests).
+STANDALONE_MODEL_KEYS = ("state", "job", "heat", "move.axes")
+STANDALONE_MODEL_FLAGS = "d99vn"
 
 SENSOR_TYPES = {
     "Bed Temperatures": {
@@ -65,7 +70,30 @@ SENSOR_TYPES = {
     "Current Layer": {"json_path": "status.job.layer"},
     "Total Layers": {"json_path": "status.job.file.numLayers"},
     "File Name": {"json_path": "status.job.file.fileName"},
+    # Digital twin (v0.2.0)
+    "File Position": {"json_path": "status.job.filePosition"},
+    "File Size": {"json_path": "status.job.file.size"},
+    "Last File Aborted": {"json_path": "status.job.lastFileAborted"},
+    "Last File Cancelled": {"json_path": "status.job.lastFileCancelled"},
+    "Display Message": {"json_path": "status.state.displayMessage"},
 }
+
+# States where a print job is running (for events and buttons)
+JOB_STATES = {
+    "processing",
+    "simulating",
+    "pausing",
+    "paused",
+    "resuming",
+    "cancelling",
+    "changingTool",
+}
+# While a job runs, refresh at most every PRINTING_INTERVAL seconds so the
+# position / progress follow the print (4 small requests: fine for a Duet 2)
+PRINTING_INTERVAL = 5
+EVENT_PRINT_STARTED = "duet3d_print_started"
+EVENT_PRINT_FINISHED = "duet3d_print_finished"
+EVENT_PRINT_FAILED = "duet3d_print_failed"
 
 PRINTER_STATUS = {
     "starting",
@@ -80,5 +108,6 @@ PRINTER_STATUS = {
     "changingTool",
     "off",
     "paused",
-    "pausing" "updating",
+    "pausing",
+    "updating",
 }
